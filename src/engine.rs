@@ -136,12 +136,12 @@ struct CachedGraph {
     last_used: u64,
 }
 // MoNaiZi 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
-//   GPU comp_kv:   32768 blocks x 256 x 288 B = 2304.0 MiB/GPU (8.39M tokens 100% HBM2e hot; 4x80G)
-//   GPU index_k:   32768 blocks x 256 x  80 B =  640.0 MiB/GPU (index scan never leaves HBM2e below 8.39M)
+//   GPU comp_kv:   32768 blocks x 256 x 288 B = 2304.0 MiB/GPU (3.36M tokens 100% HBM2e hot; 4x80G)
+//   GPU index_k:   32768 blocks x 256 x  80 B =  640.0 MiB/GPU (index scan never leaves HBM2e below 3.36M)
 //   GPU ik_bbox:   32768 blocks x   8 x 512 B =  128.0 MiB/GPU (exact 32-key page bounds + Host UVA beyond)
-//   Host UVA:     262144 total blocks = 67.11M vecs = 26.84 MILLION active tokens in DDR4!
-//   Upstream defaults (768 / 4096) were sized for the 80+64+80+80 GB rig where the 64 GB card had
-//   <0.7 GiB spare; the symmetric 4x80G layout leaves ~4.6 GiB/GPU, of which ~3.0 GiB is used here.
+//   Host UVA:     229376 blocks = 58.72M vecs = 23.49M active tokens in DDR4 (262144 total = 26.84M).
+//   Upstream defaults (768 / 4096 = 78.6K / 419K tokens) were sized for the 80+64+80+80 GB rig where
+//   the 64 GB card had <0.7 GiB spare; the symmetric 4x80G layout leaves ~4.6 GiB/GPU, ~3.0 GiB used here.
 pub const GPU_COMP_BLOCKS: usize = 32_768;
 pub const GPU_IK_BLOCKS: usize = 32_768;
 pub const TOTAL_KV_BLOCKS: usize = 262_144;

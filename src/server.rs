@@ -4090,7 +4090,7 @@ fn default_thinking_enabled() -> bool {
     }
 }
 
-/// Minimum `max_tokens` required for implicit default `reasoning_effort="high"` (4096 thinking + >=2048 answer headroom).
+/// Minimum `max_tokens` required for implicit default `reasoning_effort="high"` thinking.
 /// Requests omitting `max_tokens` default to 8192 (>= 6144 -> high thinking ON);
 /// requests with explicit tight `max_tokens < 6144` (e.g. 60/200/400/1500/4096) and no explicit thinking flag
 /// stay in clean chat mode so high-effort thinking never starves short/fixed-budget outputs.
@@ -4176,12 +4176,9 @@ fn parse_effort_mode(s: &str) -> (Option<bool>, Option<usize>) {
         "" | "none" | "off" | "disabled" | "false" | "0" | "nothink" | "direct" | "minimal" => {
             (Some(false), None)
         }
-        "fast" | "lite" => (Some(true), Some(512)),
-        "low" => (Some(true), Some(1536)),
-        "medium" | "balanced" => (Some(true), Some(2560)),
-        "high" => (Some(true), Some(4096)),
-        "max" | "xhigh" => (Some(true), Some(6144)),
-        "on" | "enabled" | "true" | "adaptive" => (Some(true), None),
+        // Effort names only toggle thinking; the depth hint is the template effort score
+        // (resolve_effort_score). A hard token cap is applied only for explicit budgets
+        // (`thinking_budget` / `budget_tokens` / ...), vLLM-style.
         _ => (Some(true), None),
     }
 }
@@ -4284,7 +4281,7 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
     }
 
     // Default to official DeepSeek-V4.1-Flash-1214 high-effort thinking mode when no explicit thinking flag is sent
-    // and output budget has room for both 4096 reasoning + >=2048 answer tokens (omitted max_tokens defaults to 8192).
+    // and output budget has room for both reasoning and answer tokens (omitted max_tokens defaults to 8192).
     // Explicit tight budgets (<6144, e.g. 16/60/200/400/1500/4096) without thinking flags stay in clean chat mode
     // so reasoning never starves fixed-budget outputs; explicit thinking/reasoning_effort flags are ALWAYS honored.
     let default_en = default_thinking_enabled() && max_tokens >= default_thinking_min_max_tokens();
@@ -4299,8 +4296,7 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
     if !enable {
         return (false, 0);
     }
-    let raw = explicit_budget.unwrap_or(4096);
-    (true, clamp_thinking_budget(raw, max_tokens))
+    thinking_budget_or_uncapped(explicit_budget, max_tokens)
 }
 
 fn resolve_anthropic_thinking(req: &AnthropicReq, max_tokens: usize) -> (bool, usize) {
@@ -4339,8 +4335,17 @@ fn resolve_anthropic_thinking(req: &AnthropicReq, max_tokens: usize) -> (bool, u
     if !enable {
         return (false, 0);
     }
-    let raw = explicit_budget.unwrap_or(4096);
-    (true, clamp_thinking_budget(raw, max_tokens))
+    thinking_budget_or_uncapped(explicit_budget, max_tokens)
+}
+
+/// vLLM-style budget policy: thinking runs until the model's natural `</think>` (0 = no cap,
+/// bounded only by `max_tokens`) unless the request carries an explicit thinking budget,
+/// which is still clamped so it never starves the final answer.
+fn thinking_budget_or_uncapped(explicit_budget: Option<usize>, max_tokens: usize) -> (bool, usize) {
+    match explicit_budget {
+        Some(raw) => (true, clamp_thinking_budget(raw, max_tokens)),
+        None => (true, 0),
+    }
 }
 
 async fn cors_middleware(req: Request, next: Next) -> Response {
@@ -6802,25 +6807,25 @@ mod tests {
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "nothink"})), 512), (false, 0));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 0})), 512), (false, 0));
 
-        // Default (no thinking flags): budget-aware reasoning_effort="high" (budget 4096, score 75)
-        // when max_tokens >= 6144 (or omitted -> 8192); explicit tight budgets < 6144 stay in clean chat mode.
+        // Default (no thinking flags): reasoning_effort="high" (score 75) when max_tokens >= 6144 (or omitted -> 8192);
+        // explicit tight budgets < 6144 stay in clean chat mode. No explicit budget -> uncapped (0), vLLM-style.
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 16), (false, 0));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 400), (false, 0));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 4096), (false, 0));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 6144), (true, 4096));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 8192), (true, 4096));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 4096), (true, 3072));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 6144), (true, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 8192), (true, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 4096), (true, 0));
         assert_eq!(resolve_effort_score(Some("low"), None, None), 50);
         assert_eq!(resolve_effort_score(Some("high"), None, None), 75);
         assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
         assert_eq!(resolve_effort_score(None, None, None), 75);
 
-        // Fast -> 512, low -> 1536 (enough for Collatz 996), medium -> 2560, high -> 4096
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "fast"})), 1024), (true, 512));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "low"})), 4096), (true, 1536));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "medium"})), 4096), (true, 2560));
+        // Effort names only toggle thinking (uncapped) at every level.
+        for eff in ["fast", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": eff})), 1024), (true, 0));
+        }
 
-        // Standalone thinking_budget > 0 auto-enables thinking!
+        // Standalone thinking_budget > 0 auto-enables thinking with that (clamped) budget!
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 384})), 1024), (true, 384));
 
         // Thinking & reasoning object variants
@@ -6834,13 +6839,15 @@ mod tests {
         );
         assert_eq!(
             resolve_openai_thinking(&mk(json!({"messages": [], "reasoning": {"effort": "high"}})), 8192),
-            (true, 4096)
+            (true, 0)
         );
 
-        // Small max_tokens=16 must reserve >=25% for final answer (cap = 12)
-        let r_sm = mk(json!({"messages": [], "chat_template_kwargs": {"thinking": true}}));
-        let (en_sm, bud_sm) = resolve_openai_thinking(&r_sm, 16);
-        assert!(en_sm && bud_sm <= 12 && bud_sm >= 1);
+        // Explicit budget with small max_tokens=16 must reserve >=25% for final answer (cap = 12)
+        let r_sm = mk(json!({"messages": [], "chat_template_kwargs": {"thinking": true, "thinking_budget": 64}}));
+        assert_eq!(resolve_openai_thinking(&r_sm, 16), (true, 12));
+        // ...while a bare thinking flag stays uncapped even for tiny max_tokens (explicit flag is honored).
+        let r_bare = mk(json!({"messages": [], "chat_template_kwargs": {"thinking": true}}));
+        assert_eq!(resolve_openai_thinking(&r_bare, 16), (true, 0));
     }
 
     #[test]
@@ -6899,10 +6906,10 @@ mod tests {
         assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 16), (false, 0));
         assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 2048), (false, 0));
         assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 4096), (false, 0));
-        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 8192), (true, 4096));
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 8192), (true, 0));
         assert_eq!(
             resolve_anthropic_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 4096),
-            (true, 3072)
+            (true, 0)
         );
         assert_eq!(
             resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "disabled"}})), 8192),
@@ -6910,11 +6917,16 @@ mod tests {
         );
         assert_eq!(
             resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "adaptive"}, "output_config": {"effort": "fast"}})), 2048),
-            (true, 512)
+            (true, 0)
         );
         assert_eq!(
             resolve_anthropic_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 8192),
-            (true, 4096)
+            (true, 0)
+        );
+        // Explicit budget_tokens keeps the budgeted (clamped) path.
+        assert_eq!(
+            resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "enabled", "budget_tokens": 600}})), 2048),
+            (true, 600)
         );
     }
 
@@ -7139,7 +7151,7 @@ mod tests {
     fn test_reasoning_effort_xhigh_and_empty_guard() {
         let mk = |v: Value| serde_json::from_value::<ChatCompletionReq>(v).unwrap();
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": ""})), 4096), (false, 0));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "xhigh"})), 8192), (true, 6144));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "xhigh"})), 8192), (true, 0));
         assert_eq!(resolve_effort_score(Some("xhigh"), None, None), 75);
         assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
     }

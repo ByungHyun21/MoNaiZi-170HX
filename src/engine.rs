@@ -136,12 +136,14 @@ struct CachedGraph {
     last_used: u64,
 }
 // MoNaiZi 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
-//   GPU comp_kv:     768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
-//   GPU index_k:    4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens HBM2e hot + seamless UVA to 1M+!)
-//   GPU ik_bbox:    4096 blocks x   8 x 512 B =  16.0 MiB/GPU (exact 32-key page bounds + 1.0 GiB Host UVA!)
+//   GPU comp_kv:   32768 blocks x 256 x 288 B = 2304.0 MiB/GPU (8.39M tokens 100% HBM2e hot; 4x80G)
+//   GPU index_k:   32768 blocks x 256 x  80 B =  640.0 MiB/GPU (index scan never leaves HBM2e below 8.39M)
+//   GPU ik_bbox:   32768 blocks x   8 x 512 B =  128.0 MiB/GPU (exact 32-key page bounds + Host UVA beyond)
 //   Host UVA:     262144 total blocks = 67.11M vecs = 26.84 MILLION active tokens in DDR4!
-pub const GPU_COMP_BLOCKS: usize = 768;
-pub const GPU_IK_BLOCKS: usize = 4_096;
+//   Upstream defaults (768 / 4096) were sized for the 80+64+80+80 GB rig where the 64 GB card had
+//   <0.7 GiB spare; the symmetric 4x80G layout leaves ~4.6 GiB/GPU, of which ~3.0 GiB is used here.
+pub const GPU_COMP_BLOCKS: usize = 32_768;
+pub const GPU_IK_BLOCKS: usize = 32_768;
 pub const TOTAL_KV_BLOCKS: usize = 262_144;
 #[allow(dead_code)]
 pub const HOST_EXTRA_COMP_BLOCKS: usize = TOTAL_KV_BLOCKS - GPU_COMP_BLOCKS;
@@ -868,10 +870,10 @@ struct GpuScratch {
 
     // KV Cache (2-Tier Hybrid Paged 1M+ Pool: GPU HBM2e Hot + 1x Shared Host DDR4 UVA!)
     win_ring: *mut u16,
-    comp_kv: *mut u8,          // 768 blocks x 256 vecs x 288 B =  54.0 MiB/GPU (HBM2e hot tier!)
-    index_k: *mut u8,          // 4096 blocks x 256 vecs x 80 B =  80.0 MiB/GPU (HBM2e hot tier!)
-    ik_bbox_gpu: *mut u16,     // 4096 blocks x 8 pages x 256 bf16 = 16.0 MiB/GPU (exact 32-key page bounds!)
-    ik_bbox_valid: *mut u8,    // 4096 blocks x 8 pages = 32 KiB/GPU (page validity mask)
+    comp_kv: *mut u8,          // GPU_COMP_BLOCKS x 256 vecs x 288 B = 2304 MiB/GPU (HBM2e hot tier!)
+    index_k: *mut u8,          // GPU_IK_BLOCKS x 256 vecs x 80 B = 640 MiB/GPU (HBM2e hot tier!)
+    ik_bbox_gpu: *mut u16,     // GPU_IK_BLOCKS x 8 pages x 256 bf16 = 128 MiB/GPU (exact 32-key page bounds!)
+    ik_bbox_valid: *mut u8,    // GPU_IK_BLOCKS x 8 pages = 256 KiB/GPU (page validity mask)
     comp_kv_host: *mut u8,     // SharedHostKvPool UVA pointer
     index_k_host: *mut u8,     // SharedHostKvPool UVA pointer
     ik_bbox_host: *mut u16,    // SharedHostKvPool UVA pointer (0 MiB GPU VRAM!)

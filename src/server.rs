@@ -510,6 +510,7 @@ struct FastDetokenizer {
 impl FastDetokenizer {
     fn build(tokenizer: &tokenizers::Tokenizer) -> Self {
         let t0 = std::time::Instant::now();
+        DsmlGuard::install(tokenizer);
         let n = tokenizer.get_vocab_size(true);
         let a1 = tokenizer
             .encode("a", false)
@@ -600,6 +601,98 @@ fn request_log_enabled_env() -> bool {
         std::env::var("MONAIZI_LOG_REQUESTS").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "disabled"
     )
+}
+
+/// Empty tool-call guard. Sampled decoding can close a tool-call block right after
+/// opening it (`<｜DSML｜ calls></｜DSML｜ calls>` or `<tool_call></tool_call>`): the turn
+/// then ends with neither content nor a call. Greedy decoding never picks that token.
+/// Right after an opener (plus whitespace) the token that starts the closing tag is
+/// removed from the candidates. Installed once from the model tokenizer.
+struct DsmlGuard {
+    openers: Vec<Vec<i32>>,
+    whitespace: Vec<i32>,
+    closer_first: Vec<i32>,
+}
+
+static DSML_GUARD: std::sync::OnceLock<DsmlGuard> = std::sync::OnceLock::new();
+
+impl DsmlGuard {
+    fn install(tokenizer: &tokenizers::Tokenizer) {
+        let enc = |s: &str| {
+            tokenizer
+                .encode(s, false)
+                .map(|e| e.get_ids().iter().map(|&i| i as i32).collect::<Vec<i32>>())
+                .unwrap_or_default()
+        };
+        let _ = DSML_GUARD.set(DsmlGuard {
+            openers: ["<｜DSML｜ calls>", "<tool_call>"].iter().map(|s| enc(s)).filter(|v| !v.is_empty()).collect(),
+            whitespace: ["\n", "\n\n", " ", "\t", "\r\n"].iter().filter_map(|s| enc(s).first().copied()).collect(),
+            closer_first: ["</｜DSML｜ calls>", "</tool_call>"].iter().filter_map(|s| enc(s).first().copied()).collect(),
+        });
+    }
+
+    fn banned_after(tail: &[i32]) -> Option<&'static [i32]> {
+        DSML_GUARD.get().and_then(|g| g.ban_list(tail))
+    }
+
+    /// Tokens that must not follow `tail`, when `tail` ends with an opener plus optional whitespace.
+    fn ban_list<'a>(&'a self, tail: &[i32]) -> Option<&'a [i32]> {
+        for opener in &self.openers {
+            let mut i = tail.len();
+            while i > 0 && self.whitespace.contains(&tail[i - 1]) {
+                i -= 1;
+            }
+            if i >= opener.len() && &tail[i - opener.len()..i] == opener.as_slice() {
+                return Some(self.closer_first.as_slice());
+            }
+        }
+        None
+    }
+}
+
+/// Remove `ban` from top-256 candidates; returns whether any was present.
+fn ban_in_cands(cands: &mut [(i32, f32)], ban: &[i32]) -> bool {
+    let mut hit = false;
+    for c in cands.iter_mut() {
+        if ban.contains(&c.0) {
+            c.1 = f32::NEG_INFINITY;
+            hit = true;
+        }
+    }
+    hit
+}
+
+#[cfg(test)]
+mod dsml_guard_tests {
+    use super::{ban_in_cands, DsmlGuard};
+
+    fn guard() -> DsmlGuard {
+        DsmlGuard {
+            openers: vec![vec![50, 51]],
+            whitespace: vec![7],
+            closer_first: vec![90, 91],
+        }
+    }
+
+    #[test]
+    fn bans_only_right_after_an_opener() {
+        let g = guard();
+        assert_eq!(g.ban_list(&[1, 2, 50, 51]), Some(&[90, 91][..]));
+        assert_eq!(g.ban_list(&[50, 51, 7, 7]), Some(&[90, 91][..]));
+        assert_eq!(g.ban_list(&[50, 51, 8]), None);
+        assert_eq!(g.ban_list(&[50]), None);
+        assert_eq!(g.ban_list(&[]), None);
+        assert_eq!(g.ban_list(&[51, 50]), None);
+    }
+
+    #[test]
+    fn banned_candidates_become_invalid() {
+        let mut cands = [(90i32, 1.0f32), (52, 0.5), (91, 0.25)];
+        assert!(ban_in_cands(&mut cands, &[90, 91]));
+        assert!(cands.iter().filter(|c| c.0 == 90 || c.0 == 91).all(|c| !c.1.is_finite()));
+        assert_eq!(cands[1], (52, 0.5));
+        assert!(!ban_in_cands(&mut cands, &[99]));
+    }
 }
 
 fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: usize) -> bool {
@@ -754,6 +847,8 @@ struct ActiveSlot {
     thinking_tokens: usize,
     total_reasoning_tokens: usize,
     think_force_closed: bool,
+    /// Steps on which the empty-tool-call guard removed the closing tag from the candidates.
+    dsml_guard_hits: u32,
     spec_policy: AdaptiveSpecPolicy,
     pending_drafts: Option<Vec<i32>>,
     spec_mem_hit: Option<(usize, u64)>,
@@ -805,7 +900,14 @@ impl ActiveSlot {
         } else {
             None
         };
+        let ban = if self.in_thinking { None } else { DsmlGuard::banned_after(self.committed_tail()) };
+        if ban.is_some() {
+            self.dsml_guard_hits += 1;
+        }
         let is_allowed = |i: usize| -> bool {
+            if ban.is_some_and(|b| b.contains(&(i as i32))) {
+                return false;
+            }
             match &mask_opt {
                 Some(w) => (i >> 5) < w.len() && ((w[i >> 5] >> (i & 31)) & 1) != 0,
                 None => true,
@@ -867,6 +969,12 @@ impl ActiveSlot {
             }
         }
         top[0].0 as i32
+    }
+
+    /// Last committed tokens, enough to recognise a tool-call opener at the end.
+    fn committed_tail(&self) -> &[i32] {
+        let n = self.all_tokens.len();
+        &self.all_tokens[n.saturating_sub(8)..]
     }
 
     /// O(1) tail repetition / runaway-thinking loop detector (<2us per step, zero heap alloc).
@@ -1158,7 +1266,7 @@ impl ActiveSlot {
         if let Some(reason) = hit_stop_reason {
             if request_log_enabled_env() {
                 eprintln!(
-                    "[Request] temp={:.2} top_p={:.2} max_tokens={} budget={} start_thinking={} prompt={} cached={} completion={} reasoning={} think_force_closed={} loop_broken={} finish={}",
+                    "[Request] temp={:.2} top_p={:.2} max_tokens={} budget={} start_thinking={} prompt={} cached={} completion={} reasoning={} think_force_closed={} loop_broken={} dsml_guard={} finish={}",
                     self.params.temperature,
                     self.params.top_p,
                     self.params.max_tokens,
@@ -1170,6 +1278,7 @@ impl ActiveSlot {
                     self.total_reasoning_tokens,
                     self.think_force_closed,
                     loop_broken,
+                    self.dsml_guard_hits,
                     reason
                 );
             }
@@ -2127,6 +2236,7 @@ fn spawn_scheduler_thread(
                         vis_anchor_str: String::new(),
                         pending_vis: Vec::with_capacity(4),
                         stop_holdback: String::new(),
+                        dsml_guard_hits: 0,
                         in_thinking: req.params.start_in_thinking,
                         thinking_tokens: 0,
                         total_reasoning_tokens: 0,
@@ -2998,6 +3108,14 @@ fn spawn_scheduler_thread(
                                 while k_match < k_batch {
                                     let row = bi * m_ver + k_match;
                                     cands.copy_from_slice(&all_top[row * 256..(row + 1) * 256]);
+                                    if !s.in_thinking {
+                                        let mut tail = s.committed_tail().to_vec();
+                                        tail.extend_from_slice(&d_vec[..k_match]);
+                                        if let Some(ban) = DsmlGuard::banned_after(&tail) {
+                                            ban_in_cands(&mut cands, ban);
+                                            s.dsml_guard_hits += 1;
+                                        }
+                                    }
                                     let target_t = sample_top256_gumbel_max(
                                         &mut cands,
                                         s.params.temperature,
@@ -3018,6 +3136,14 @@ fn spawn_scheduler_thread(
                                 } else {
                                     let row = bi * m_ver + k_batch;
                                     cands.copy_from_slice(&all_top[row * 256..(row + 1) * 256]);
+                                    if !s.in_thinking {
+                                        let mut tail = s.committed_tail().to_vec();
+                                        tail.extend_from_slice(&d_vec[..k_batch]);
+                                        if let Some(ban) = DsmlGuard::banned_after(&tail) {
+                                            ban_in_cands(&mut cands, ban);
+                                            s.dsml_guard_hits += 1;
+                                        }
+                                    }
                                     sample_top256_gumbel_max(
                                         &mut cands,
                                         s.params.temperature,
@@ -3310,8 +3436,14 @@ fn spawn_scheduler_thread(
                     );
                     let mut cands = [(0i32, f32::NEG_INFINITY); 256];
                     let mut out = Vec::with_capacity(b);
-                    for (i, s) in decoding.iter().enumerate() {
+                    for (i, s) in decoding.iter_mut().enumerate() {
                         cands.copy_from_slice(&all_top[i * 256..(i + 1) * 256]);
+                        if !s.in_thinking {
+                            if let Some(ban) = DsmlGuard::banned_after(s.committed_tail()) {
+                                ban_in_cands(&mut cands, ban);
+                                s.dsml_guard_hits += 1;
+                            }
+                        }
                         out.push(sample_top256_gumbel_max(
                             &mut cands,
                             s.params.temperature,

@@ -224,6 +224,8 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | Persistent BLAKE3-verified NVMe CoW KV snapshot directory |
 | `MONAIZI_LORA_DIR` | `/var/lib/monaizi/loras` | Allowed root directory for zero-restart `/v1/lora/load` hot-swapping |
 
+Tool-call guard (always on): right after `<｜DSML｜ calls>` or `<tool_call>` opens, the token that starts the closing tag cannot be sampled, so a turn cannot end with an empty tool-call block. The `[Request]` line counts its interventions as `dsml_guard=`.
+
 ---
 
 ## HTTP API Reference

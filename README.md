@@ -218,6 +218,9 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | Maximum allowed `max_tokens` / `max_completion_tokens` (requests exceeding this return HTTP `400`) |
 | `MONAIZI_DETERMINISTIC_W2` | `0` | `0` = max throughput (`atomicAdd` W2 MoE); `1` = strict bit-exact deterministic W2 + CUDA Graphs (also live-toggleable via `/debug/diag?deterministic=1`) |
 | `MONAIZI_LOOP_GUARD` | `1` | Automatic repetition/overthinking loop protection |
+| `MONAIZI_DEFAULT_TEMPERATURE` | `1.0` | Temperature when a request omits it — the same default as vLLM's OpenAI server. The earlier `0.0` decoded greedily, which makes long thinking and tool-call arguments loop on lists |
+| `MONAIZI_DEFAULT_TOP_P` | `1.0` | `top_p` when a request omits it — also vLLM's default |
+| `MONAIZI_LOG_REQUESTS` | `1` | One `[Request]` line per finished request: effective sampling, token counts, `finish`, whether the loop guard or the thinking budget closed the reasoning |
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | Persistent BLAKE3-verified NVMe CoW KV snapshot directory |
 | `MONAIZI_LORA_DIR` | `/var/lib/monaizi/loras` | Allowed root directory for zero-restart `/v1/lora/load` hot-swapping |
 

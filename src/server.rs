@@ -575,6 +575,33 @@ fn loop_guard_enabled_env() -> bool {
     }
 }
 
+/// Sampling defaults for requests that omit them, identical to vLLM's OpenAI server
+/// (temperature 1.0, top_p 1.0). The former greedy default made long thinking and
+/// tool-call arguments fall into list loops. `MONAIZI_DEFAULT_TEMPERATURE` and
+/// `MONAIZI_DEFAULT_TOP_P` override them per host.
+fn default_temperature() -> f32 {
+    env_f32("MONAIZI_DEFAULT_TEMPERATURE", 1.0).clamp(0.0, 2.0)
+}
+
+fn default_top_p() -> f32 {
+    env_f32("MONAIZI_DEFAULT_TOP_P", 1.0).clamp(0.01, 1.0)
+}
+
+fn env_f32(key: &str, fallback: f32) -> f32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(fallback)
+}
+
+/// One summary line per finished request; `MONAIZI_LOG_REQUESTS=0` disables it.
+fn request_log_enabled_env() -> bool {
+    !matches!(
+        std::env::var("MONAIZI_LOG_REQUESTS").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "disabled"
+    )
+}
+
 fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: usize) -> bool {
     if !loop_guard_enabled_env() {
         return false;
@@ -1129,6 +1156,23 @@ impl ActiveSlot {
         }
 
         if let Some(reason) = hit_stop_reason {
+            if request_log_enabled_env() {
+                eprintln!(
+                    "[Request] temp={:.2} top_p={:.2} max_tokens={} budget={} start_thinking={} prompt={} cached={} completion={} reasoning={} think_force_closed={} loop_broken={} finish={}",
+                    self.params.temperature,
+                    self.params.top_p,
+                    self.params.max_tokens,
+                    self.params.thinking_budget,
+                    self.params.start_in_thinking,
+                    self.prompt_len,
+                    self.cached_prompt_tokens,
+                    self.generated_ids.len(),
+                    self.total_reasoning_tokens,
+                    self.think_force_closed,
+                    loop_broken,
+                    reason
+                );
+            }
             let _ = self.tx.send(TokenEvent::Done {
                 finish_reason: reason.to_string(),
                 prompt_tokens: self.prompt_len,
@@ -4999,8 +5043,8 @@ async fn chat_completions_handler(
     let params = GenParams {
         max_tokens,
         thinking_budget,
-        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
-        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
+        temperature: req.temperature.map_or_else(default_temperature, |t| t.clamp(0.0, 2.0)),
+        top_p: req.top_p.map_or_else(default_top_p, |p| p.clamp(0.01, 1.0)),
         stop: parse_stop(req.stop.as_ref()),
         seed: req.seed.unwrap_or(0),
         start_in_thinking: enable_thinking,
@@ -5669,8 +5713,8 @@ async fn completions_handler(
     let params = GenParams {
         max_tokens: req.max_tokens.unwrap_or(128).clamp(1, avail_gen),
         thinking_budget: 0,
-        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
-        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
+        temperature: req.temperature.map_or_else(default_temperature, |t| t.clamp(0.0, 2.0)),
+        top_p: req.top_p.map_or_else(default_top_p, |p| p.clamp(0.01, 1.0)),
         stop: parse_stop(req.stop.as_ref()),
         seed: req.seed.unwrap_or(0),
         start_in_thinking: false,
@@ -5954,8 +5998,8 @@ async fn anthropic_messages_handler(
     let params = GenParams {
         max_tokens,
         thinking_budget,
-        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
-        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
+        temperature: req.temperature.map_or_else(default_temperature, |t| t.clamp(0.0, 2.0)),
+        top_p: req.top_p.map_or_else(default_top_p, |p| p.clamp(0.01, 1.0)),
         stop: req.stop_sequences.unwrap_or_default(),
         seed: 0,
         start_in_thinking: enable_thinking,
